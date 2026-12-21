@@ -1,0 +1,25 @@
+# Виртуальное окружение
+.venv/
+venv/
+
+# Сборка PyInstaller
+build/
+dist/
+
+# Кэш Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Данные сейфа и временные файлы — НИКОГДА не коммитим
+vault.dat
+*.bak
+*.tmp
+.env
+
+# IDE и ОС
+.idea/
+.vscode/
+*.log
+Thumbs.db
+desktop.ini
