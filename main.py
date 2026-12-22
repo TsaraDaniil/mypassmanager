@@ -3,7 +3,10 @@ import json
 import math
 import os
 import secrets
+import shutil
 import string
+import struct
+import sys
 import time
 import tkinter as tk
 
@@ -12,11 +15,46 @@ from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
-# Имя файла, где будут храниться зашифрованные пароли
-VAULT_FILE = "vault.dat"
+# Версия приложения (показывается в интерфейсе и используется в релизах)
+APP_NAME = "MyPassManager"
+APP_VERSION = "1.1.0"
 
 # Через сколько секунд бездействия сейф закрывается сам
 IDLE_LOCK_SECONDS = 300
+
+# Через сколько секунд очищается скопированный пароль
+CLIPBOARD_CLEAR_SECONDS = 20
+
+# Минимальная длина мастер-пароля для новых хранилищ
+MIN_MASTER_PASSWORD_LENGTH = 12
+
+# Параметры шифрования
+PBKDF2_ITERATIONS = 600_000
+LEGACY_PBKDF2_ITERATIONS = 480_000
+SALT_SIZE = 16
+
+# Формат файла: "PWMGR1\0\0" + версия + KDF + итерации + длина соли + соль + Fernet-токен
+VAULT_MAGIC = b"PWMGR1\x00\x00"
+VAULT_FORMAT_VERSION = 1
+KDF_PBKDF2_SHA256 = 1
+VAULT_HEADER_SIZE = len(VAULT_MAGIC) + 1 + 1 + 4 + 1 + SALT_SIZE
+
+# Переменная окружения для нестандартного пути (тесты, переносимые сборки)
+VAULT_PATH_ENV = "PASSMANAGER_VAULT"
+
+
+class VaultError(Exception):
+    """Ошибка формата или целостности файла хранилища."""
+
+
+def _default_vault_dir() -> str:
+    base = os.environ.get("APPDATA") or os.path.join(
+        os.path.expanduser("~"), ".config")
+    return os.path.join(base, APP_NAME)
+
+
+VAULT_DIR = _default_vault_dir()
+VAULT_FILE = os.path.join(VAULT_DIR, "vault.dat")
 
 # Настройка тёмной темы интерфейса
 ctk.set_appearance_mode("dark")
@@ -142,47 +180,360 @@ def password_strength(password: str):
 # ==========================================
 # БЛОК 2. КРИПТОГРАФИЯ (ШИФРОВАНИЕ И КЛЮЧИ)
 # ==========================================
-def derive_key(master_password: str, salt: bytes) -> bytes:
+def derive_key(master_password: str, salt: bytes,
+               iterations: int = PBKDF2_ITERATIONS) -> bytes:
     """Превращает мастер-пароль и случайную 'соль' в криптографический ключ."""
     kdf = PBKDF2HMAC(
         algorithm=hashes.SHA256(),
         length=32,
         salt=salt,
-        iterations=480000,  # Высокое число повторений замедляет подбор пароля
+        iterations=iterations,  # Высокое число повторений замедляет подбор пароля
     )
     return base64.urlsafe_b64encode(kdf.derive(master_password.encode("utf-8")))
 
 
-def save_vault(data: list, master_password: str):
-    """Шифрует список паролей и записывает в файл."""
-    salt = os.urandom(16)
-    key = derive_key(master_password, salt)
-    fernet = Fernet(key)
-
+def _encrypt_vault_payload(data: list, master_password: str) -> bytes:
+    """Собирает файл нового формата: заголовок + соль + зашифрованные данные."""
+    salt = os.urandom(SALT_SIZE)
+    key = derive_key(master_password, salt, PBKDF2_ITERATIONS)
     json_bytes = json.dumps(data, ensure_ascii=False).encode("utf-8")
-    encrypted_data = fernet.encrypt(json_bytes)
+    token = Fernet(key).encrypt(json_bytes)
+    header = (
+        VAULT_MAGIC
+        + struct.pack(">BBI", VAULT_FORMAT_VERSION, KDF_PBKDF2_SHA256,
+                      PBKDF2_ITERATIONS)
+        + bytes([SALT_SIZE])
+    )
+    return header + salt + token
 
-    # Первые 16 байт файла — соль, остальное — зашифрованные данные
-    with open(VAULT_FILE, "wb") as f:
-        f.write(salt + encrypted_data)
+
+def _decrypt_vault_payload(raw: bytes, master_password: str) -> list:
+    """Расшифровывает хранилище нового формата или старого (соль + токен)."""
+    if len(raw) < SALT_SIZE:
+        raise VaultError("Файл хранилища повреждён")
+
+    if raw.startswith(VAULT_MAGIC):
+        # magic (8) + версия, KDF, итерации, длина соли (7) = 15 байт до соли
+        salt_offset = len(VAULT_MAGIC) + 7
+        if len(raw) < VAULT_HEADER_SIZE:
+            raise VaultError("Файл хранилища повреждён")
+        version, kdf_id, iterations, salt_len = struct.unpack(
+            ">BBIB", raw[len(VAULT_MAGIC):salt_offset])
+        if version != VAULT_FORMAT_VERSION:
+            raise VaultError("Неподдерживаемая версия хранилища")
+        if kdf_id != KDF_PBKDF2_SHA256:
+            raise VaultError("Неподдерживаемый алгоритм хранилища")
+        if not 100_000 <= iterations <= 5_000_000 or salt_len != SALT_SIZE:
+            raise VaultError("Файл хранилища повреждён")
+        salt = raw[salt_offset:salt_offset + salt_len]
+        token = raw[salt_offset + salt_len:]
+    else:
+        # Старый формат (1.0.x): первые 16 байт — соль, дальше Fernet-токен,
+        # ключ выводился с 480 000 итераций.
+        iterations = LEGACY_PBKDF2_ITERATIONS
+        salt = raw[:SALT_SIZE]
+        token = raw[SALT_SIZE:]
+
+    if not token:
+        raise VaultError("Файл хранилища повреждён")
+
+    key = derive_key(master_password, salt, iterations)
+    decrypted_bytes = Fernet(key).decrypt(token)
+    try:
+        data = json.loads(decrypted_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise VaultError("Файл хранилища повреждён") from exc
+    if not isinstance(data, list):
+        raise VaultError("Файл хранилища повреждён")
+    return data
+
+
+def _write_vault_atomic(payload: bytes):
+    """Пишет файл атомарно: .tmp + fsync + os.replace, старую версию — в .bak."""
+    directory = os.path.dirname(os.path.abspath(VAULT_FILE))
+    os.makedirs(directory, exist_ok=True)
+    tmp = VAULT_FILE + ".tmp"
+    bak = VAULT_FILE + ".bak"
+    bak_tmp = bak + ".tmp"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        if os.path.exists(VAULT_FILE):
+            shutil.copy2(VAULT_FILE, bak_tmp)
+            os.replace(bak_tmp, bak)
+        os.replace(tmp, VAULT_FILE)
+    finally:
+        for leftover in (tmp, bak_tmp):
+            try:
+                if os.path.exists(leftover):
+                    os.remove(leftover)
+            except OSError:
+                pass
+
+
+def save_vault(data: list, master_password: str):
+    """Шифрует список паролей и атомарно записывает в файл."""
+    _write_vault_atomic(_encrypt_vault_payload(data, master_password))
+
+
+def _load_vault_from_path(path: str, master_password: str) -> list:
+    with open(path, "rb") as f:
+        raw = f.read()
+    return _decrypt_vault_payload(raw, master_password)
+
+
+def load_vault_ex(master_password: str):
+    """Возвращает (данные, источник), где источник — 'main', 'backup' или None.
+
+    Если основной файл повреждён, пробует резервную копию `.bak`.
+    """
+    main_error = None
+    if os.path.exists(VAULT_FILE):
+        try:
+            return _load_vault_from_path(VAULT_FILE, master_password), "main"
+        except (InvalidToken, VaultError, OSError) as exc:
+            main_error = exc
+
+    bak = VAULT_FILE + ".bak"
+    if os.path.exists(bak):
+        try:
+            return _load_vault_from_path(bak, master_password), "backup"
+        except (InvalidToken, VaultError, OSError) as exc:
+            if main_error is None:
+                main_error = exc
+
+    if main_error is not None:
+        raise main_error
+    return [], None
 
 
 def load_vault(master_password: str) -> list:
     """Читает файл и расшифровывает базу. Если файла нет — возвращает []."""
-    if not os.path.exists(VAULT_FILE):
-        return []
+    data, _source = load_vault_ex(master_password)
+    return data
 
-    with open(VAULT_FILE, "rb") as f:
-        raw_data = f.read()
 
-    salt = raw_data[:16]
-    encrypted_data = raw_data[16:]
+def _legacy_vault_candidates():
+    """Где может лежать vault.dat от старых версий (рядом с exe/скриптом или в CWD)."""
+    candidates = []
+    if getattr(sys, "frozen", False):
+        candidates.append(os.path.join(os.path.dirname(sys.executable), "vault.dat"))
+    else:
+        candidates.append(os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "vault.dat"))
+    candidates.append(os.path.join(os.getcwd(), "vault.dat"))
+    unique = []
+    seen = set()
+    for candidate in candidates:
+        path = os.path.abspath(candidate)
+        key = os.path.normcase(path)
+        if key not in seen:
+            seen.add(key)
+            unique.append(path)
+    return unique
 
-    key = derive_key(master_password, salt)
-    fernet = Fernet(key)
 
-    decrypted_bytes = fernet.decrypt(encrypted_data)
-    return json.loads(decrypted_bytes.decode("utf-8"))
+def ensure_vault_location():
+    """Выбирает путь к хранилищу и переносит старый vault.dat в %APPDATA%.
+
+    Возвращает путь, откуда хранилище было скопировано, либо None.
+    Старый файл не удаляется — копия остаётся на месте.
+    """
+    global VAULT_DIR, VAULT_FILE
+    override = os.environ.get(VAULT_PATH_ENV, "").strip()
+    if override:
+        VAULT_FILE = os.path.abspath(override)
+        VAULT_DIR = os.path.dirname(VAULT_FILE) or "."
+        os.makedirs(VAULT_DIR, exist_ok=True)
+        return None
+
+    VAULT_DIR = _default_vault_dir()
+    try:
+        os.makedirs(VAULT_DIR, exist_ok=True)
+    except OSError:
+        # Если папку данных создать нельзя, работаем рядом с приложением
+        VAULT_DIR = (os.path.dirname(sys.executable)
+                     if getattr(sys, "frozen", False)
+                     else os.path.dirname(os.path.abspath(__file__)))
+        VAULT_FILE = os.path.join(VAULT_DIR, "vault.dat")
+        return None
+
+    VAULT_FILE = os.path.join(VAULT_DIR, "vault.dat")
+    if os.path.exists(VAULT_FILE):
+        return None
+
+    target = os.path.abspath(VAULT_FILE)
+    for candidate in _legacy_vault_candidates():
+        if os.path.normcase(candidate) == os.path.normcase(target):
+            continue
+        source = None
+        if os.path.isfile(candidate):
+            source = candidate
+        elif os.path.isfile(candidate + ".bak"):
+            source = candidate + ".bak"
+        if source is None:
+            continue
+        try:
+            shutil.copy2(source, VAULT_FILE)
+            return source
+        except OSError:
+            try:
+                if os.path.exists(VAULT_FILE) and os.path.getsize(VAULT_FILE) == 0:
+                    os.remove(VAULT_FILE)
+            except OSError:
+                pass
+    return None
+
+
+# ==========================================
+# БЛОК 2b. БУФЕР ОБМЕНА (WINDOWS)
+# ==========================================
+_WIN32_CLIPBOARD = None
+CF_UNICODETEXT = 13
+GMEM_MOVEABLE = 0x0002
+CLIPBOARD_PRIVATE_FORMATS = (
+    "ExcludeClipboardContentFromMonitorProcessing",
+    "CanIncludeInClipboardHistory",
+    "CanUploadToCloudClipboard",
+)
+
+
+def _get_win32_clipboard():
+    """Ленивая инициализация Win32 API для работы с буфером обмена."""
+    global _WIN32_CLIPBOARD
+    if os.name != "nt":
+        return None
+    if _WIN32_CLIPBOARD is not None:
+        return _WIN32_CLIPBOARD
+
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.CloseClipboard.argtypes = []
+    user32.CloseClipboard.restype = wintypes.BOOL
+    user32.EmptyClipboard.argtypes = []
+    user32.EmptyClipboard.restype = wintypes.BOOL
+    user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    user32.SetClipboardData.restype = wintypes.HANDLE
+    user32.GetClipboardData.argtypes = [wintypes.UINT]
+    user32.GetClipboardData.restype = wintypes.HANDLE
+    user32.RegisterClipboardFormatW.argtypes = [wintypes.LPCWSTR]
+    user32.RegisterClipboardFormatW.restype = wintypes.UINT
+
+    kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+    kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalUnlock.restype = wintypes.BOOL
+    kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalFree.restype = wintypes.HGLOBAL
+
+    _WIN32_CLIPBOARD = {
+        "ctypes": ctypes,
+        "user32": user32,
+        "kernel32": kernel32,
+    }
+    return _WIN32_CLIPBOARD
+
+
+def _open_clipboard_native(retries: int = 12):
+    api = _get_win32_clipboard()
+    if api is None:
+        return None
+    for _ in range(retries):
+        if api["user32"].OpenClipboard(None):
+            return api
+        time.sleep(0.02)
+    return None
+
+
+def _set_clipboard_bytes(api, fmt: int, payload: bytes) -> bool:
+    kernel32 = api["kernel32"]
+    user32 = api["user32"]
+    handle = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(payload))
+    if not handle:
+        return False
+    pointer = kernel32.GlobalLock(handle)
+    if not pointer:
+        kernel32.GlobalFree(handle)
+        return False
+    api["ctypes"].memmove(pointer, payload, len(payload))
+    kernel32.GlobalUnlock(handle)
+    if not user32.SetClipboardData(fmt, handle):
+        kernel32.GlobalFree(handle)
+        return False
+    return True
+
+
+def copy_to_clipboard_private(text: str) -> bool:
+    """Копирует текст с пометками, исключающими его из истории и облака Windows."""
+    if not text or os.name != "nt":
+        return False
+    api = _open_clipboard_native()
+    if api is None:
+        return False
+    user32 = api["user32"]
+    try:
+        if not user32.EmptyClipboard():
+            return False
+        if not _set_clipboard_bytes(
+                api, CF_UNICODETEXT, (text + "\0").encode("utf-16-le")):
+            user32.EmptyClipboard()
+            return False
+        for name in CLIPBOARD_PRIVATE_FORMATS:
+            fmt = user32.RegisterClipboardFormatW(name)
+            if not fmt or not _set_clipboard_bytes(
+                    api, fmt, b"\x00\x00\x00\x00"):
+                # Не оставляем пароль в буфере, если пометки не установились
+                user32.EmptyClipboard()
+                return False
+        return True
+    finally:
+        user32.CloseClipboard()
+
+
+def read_clipboard_text_native():
+    """Возвращает текст из буфера обмена или None."""
+    if os.name != "nt":
+        return None
+    api = _open_clipboard_native()
+    if api is None:
+        return None
+    user32 = api["user32"]
+    kernel32 = api["kernel32"]
+    try:
+        handle = user32.GetClipboardData(CF_UNICODETEXT)
+        if not handle:
+            return None
+        pointer = kernel32.GlobalLock(handle)
+        if not pointer:
+            return None
+        try:
+            return api["ctypes"].wstring_at(pointer)
+        finally:
+            kernel32.GlobalUnlock(handle)
+    finally:
+        user32.CloseClipboard()
+
+
+def clear_clipboard_native() -> bool:
+    if os.name != "nt":
+        return False
+    api = _open_clipboard_native()
+    if api is None:
+        return False
+    try:
+        return bool(api["user32"].EmptyClipboard())
+    finally:
+        api["user32"].CloseClipboard()
 
 
 # ==========================================
@@ -329,7 +680,8 @@ class PasswordManagerApp(ctk.CTk):
 
     def __init__(self):
         super().__init__()
-        self.title("Мой Менеджер Паролей")
+        self._vault_migrated_from = ensure_vault_location()
+        self.title(f"Мой Менеджер Паролей {APP_VERSION}")
         self.geometry("980x680")
         self.minsize(860, 600)
         self.configure(fg_color="#0f1c36")
@@ -348,6 +700,9 @@ class PasswordManagerApp(ctk.CTk):
         self._pulse_token = 0
         self._login_outer = None
         self._login_error_label = None
+        self.pass_confirm_entry = None
+        self._secret_clipboard_value = ""
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
 
         # Живой фон (создаётся один раз и переживает смену экранов)
         self.bg_canvas = tk.Canvas(self, highlightthickness=0, bd=0, bg=BG)
@@ -655,9 +1010,50 @@ class PasswordManagerApp(ctk.CTk):
         slide()
 
     def _clear_clipboard_if(self, value: str):
+        if not value:
+            return
+        if os.name == "nt":
+            current = read_clipboard_text_native()
+            if current == value:
+                clear_clipboard_native()
+                if self._secret_clipboard_value == value:
+                    self._secret_clipboard_value = ""
+            elif current is not None and self._secret_clipboard_value == value:
+                self._secret_clipboard_value = ""
+            return
         try:
             if self.clipboard_get() == value:
                 self.clipboard_clear()
+        except tk.TclError:
+            pass
+        if self._secret_clipboard_value == value:
+            self._secret_clipboard_value = ""
+
+    def _copy_secret(self, text: str) -> bool:
+        """Копирует пароль в буфер, не попадая в историю Windows, и планирует очистку."""
+        if not text:
+            return False
+        if os.name == "nt":
+            if not copy_to_clipboard_private(text):
+                return False
+        else:
+            try:
+                self.clipboard_clear()
+                self.clipboard_append(text)
+                self.update_idletasks()
+            except tk.TclError:
+                return False
+        self._secret_clipboard_value = text
+        self.after(CLIPBOARD_CLEAR_SECONDS * 1000,
+                   lambda: self._clear_clipboard_if(text))
+        return True
+
+    def _on_close(self):
+        secret = getattr(self, "_secret_clipboard_value", "")
+        if secret:
+            self._clear_clipboard_if(secret)
+        try:
+            self.destroy()
         except tk.TclError:
             pass
 
@@ -789,6 +1185,7 @@ class PasswordManagerApp(ctk.CTk):
     def show_login_screen(self):
         is_new = not os.path.exists(VAULT_FILE)
         token = self._pulse_token
+        self.pass_confirm_entry = None
 
         outer = ctk.CTkFrame(self, fg_color=GLASS, corner_radius=24,
                              border_width=1, border_color="#2c4a7f",
@@ -811,7 +1208,7 @@ class PasswordManagerApp(ctk.CTk):
                      text_color=TEXT).pack(pady=(0, 8))
 
         subtitle = (
-            "Придумайте мастер-пароль — он защитит ваши данные."
+            f"Придумайте мастер-пароль (минимум {MIN_MASTER_PASSWORD_LENGTH} символов) — он защитит ваши данные."
             if is_new
             else "Введите мастер-пароль, чтобы открыть сейф."
         )
@@ -832,11 +1229,16 @@ class PasswordManagerApp(ctk.CTk):
         self.pass_entry.bind("<Return>", lambda _e: self.unlock_vault())
 
         def toggle_visibility():
+            entries = [self.pass_entry]
+            if self.pass_confirm_entry is not None:
+                entries.append(self.pass_confirm_entry)
             if self.pass_entry.cget("show") == "":
-                self.pass_entry.configure(show="*")
+                for entry in entries:
+                    entry.configure(show="*")
                 eye_button.configure(text="👁")
             else:
-                self.pass_entry.configure(show="")
+                for entry in entries:
+                    entry.configure(show="")
                 eye_button.configure(text="🙈")
 
         eye_button = ctk.CTkButton(
@@ -846,6 +1248,20 @@ class PasswordManagerApp(ctk.CTk):
             command=toggle_visibility,
         )
         eye_button.pack(side="left", padx=(8, 0))
+
+        if is_new:
+            confirm_row = ctk.CTkFrame(card, fg_color="transparent")
+            confirm_row.pack(pady=(10, 0))
+            self.pass_confirm_entry = ctk.CTkEntry(
+                confirm_row, width=340, height=46, corner_radius=13,
+                fg_color=GLASS_DEEP, border_width=1, border_color="#24365a",
+                placeholder_text="Повторите мастер-пароль",
+                placeholder_text_color=MUTED, show="*",
+                font=(FONT, 14), text_color=TEXT,
+            )
+            self.pass_confirm_entry.pack(side="left")
+            self.pass_confirm_entry.bind(
+                "<Return>", lambda _e: self.unlock_vault())
 
         self._login_error_label = ctk.CTkLabel(
             card, text="", font=(FONT, 11), text_color=DANGER,
@@ -867,10 +1283,17 @@ class PasswordManagerApp(ctk.CTk):
         )
         ctk.CTkLabel(card, text=hint, font=(FONT, 10), text_color="#65769a",
                      wraplength=330, justify="center").pack(
-            padx=40, pady=(0, 30))
+            padx=40, pady=(0, 10))
+        ctk.CTkLabel(card, text=f"{APP_NAME} {APP_VERSION}",
+                     font=(FONT, 9), text_color="#4d5f82").pack(
+            pady=(0, 20))
 
         self.pass_entry.bind(
             "<KeyPress>", lambda _e: self._login_error_label.configure(text=""))
+        if self.pass_confirm_entry is not None:
+            self.pass_confirm_entry.bind(
+                "<KeyPress>",
+                lambda _e: self._login_error_label.configure(text=""))
 
         # Появление карточки снизу
         def entrance(i: int = 0, steps: int = 10):
@@ -911,16 +1334,33 @@ class PasswordManagerApp(ctk.CTk):
     def unlock_vault(self):
         if self._switching:
             return
+        is_new = not os.path.exists(VAULT_FILE)
         pwd = self.pass_entry.get()
-        if len(pwd) < 4:
-            self._login_error("Пароль должен быть не короче 4 символов")
+        if is_new:
+            if len(pwd) < MIN_MASTER_PASSWORD_LENGTH:
+                self._login_error(
+                    f"Мастер-пароль должен быть не короче {MIN_MASTER_PASSWORD_LENGTH} символов")
+                self._shake_login()
+                return
+            confirm = (self.pass_confirm_entry.get()
+                       if self.pass_confirm_entry is not None else "")
+            if pwd != confirm:
+                self._login_error("Пароли не совпадают")
+                self._shake_login()
+                return
+        elif not pwd:
+            self._login_error("Введите мастер-пароль")
             self._shake_login()
             return
 
         try:
-            self.entries = load_vault(pwd)
+            self.entries, source = load_vault_ex(pwd)
         except InvalidToken:
             self._login_error("Неверный мастер-пароль")
+            self._shake_login()
+            return
+        except VaultError as exc:
+            self._login_error(str(exc) or "Файл хранилища повреждён")
             self._shake_login()
             return
         except Exception:
@@ -931,14 +1371,30 @@ class PasswordManagerApp(ctk.CTk):
         self.master_password = pwd
         self._last_activity = time.monotonic()
         try:
-            if not os.path.exists(VAULT_FILE):
+            if source == "backup" and os.path.exists(VAULT_FILE):
+                # Повреждённый основной файл убираем в сторону, чтобы не затереть .bak
+                os.replace(VAULT_FILE, VAULT_FILE + ".corrupt")
+            if not os.path.exists(VAULT_FILE) or source == "backup":
                 save_vault(self.entries, self.master_password)
         except Exception:
-            self._login_error("Не удалось создать файл хранилища")
+            self.master_password = ""
+            self.entries = []
+            self._login_error("Не удалось сохранить файл хранилища")
             self._shake_login()
             return
 
+        restored = source == "backup"
+        migrated_from = getattr(self, "_vault_migrated_from", None)
+        self._vault_migrated_from = None
         self._switch_screen(self.show_main_screen)
+        if restored:
+            self.after(700, lambda: self.show_toast(
+                "Хранилище восстановлено из резервной копии",
+                icon="♻", kind="info"))
+        elif migrated_from:
+            self.after(700, lambda: self.show_toast(
+                "Хранилище перенесено в папку данных приложения",
+                icon="📁", kind="info"))
 
     def lock_vault(self):
         self.master_password = ""
@@ -1188,10 +1644,12 @@ class PasswordManagerApp(ctk.CTk):
         if not password:
             self.show_toast("В записи нет пароля", icon="!", kind="error")
             return
-        self.clipboard_clear()
-        self.clipboard_append(password)
-        self.show_toast("Пароль скопирован — буфер очистится через 20 секунд")
-        self.after(20000, lambda: self._clear_clipboard_if(password))
+        if not self._copy_secret(password):
+            self.show_toast("Не удалось скопировать — буфер обмена занят",
+                            icon="!", kind="error")
+            return
+        self.show_toast(
+            f"Пароль скопирован — буфер очистится через {CLIPBOARD_CLEAR_SECONDS} секунд")
 
     def delete_entry(self, index: int):
         if not 0 <= index < len(self.entries):
@@ -1789,9 +2247,13 @@ class PasswordManagerApp(ctk.CTk):
                 status.configure(text="Сначала сгенерируйте пароль",
                                  text_color=DANGER)
                 return
-            self.clipboard_clear()
-            self.clipboard_append(pwd)
-            status.configure(text="Скопировано в буфер ✓", text_color=SUCCESS)
+            if not self._copy_secret(pwd):
+                status.configure(text="Не удалось скопировать — буфер занят",
+                                 text_color=DANGER)
+                return
+            status.configure(
+                text=f"Скопировано — буфер очистится через {CLIPBOARD_CLEAR_SECONDS} с",
+                text_color=SUCCESS)
 
             def clear_status():
                 try:

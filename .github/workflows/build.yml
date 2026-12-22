@@ -33,18 +33,32 @@ jobs:
       - name: Check syntax
         run: python -m py_compile main.py
 
+      - name: Run tests
+        run: python -m unittest discover -s tests -v
+
       - name: Build EXE
         run: pyinstaller PassManager.spec --noconfirm
+
+      - name: Generate checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash dist/PassManager.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  PassManager.exe" | Set-Content -Encoding ascii dist/PassManager.exe.sha256
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: PassManager-windows
-          path: dist/PassManager.exe
+          path: |
+            dist/PassManager.exe
+            dist/PassManager.exe.sha256
 
       - name: Attach EXE to release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/PassManager.exe
+          name: PassManager ${{ github.ref_name }}
+          files: |
+            dist/PassManager.exe
+            dist/PassManager.exe.sha256
           generate_release_notes: true
