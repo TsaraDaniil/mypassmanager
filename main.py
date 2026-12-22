@@ -17,7 +17,7 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
 # Версия приложения (показывается в интерфейсе и используется в релизах)
 APP_NAME = "MyPassManager"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 
 # Через сколько секунд бездействия сейф закрывается сам
 IDLE_LOCK_SECONDS = 300
@@ -45,6 +45,14 @@ VAULT_PATH_ENV = "PASSMANAGER_VAULT"
 
 class VaultError(Exception):
     """Ошибка формата или целостности файла хранилища."""
+
+
+def resource_path(*parts: str) -> str:
+    """Путь к ресурсу рядом с main.py или внутри onefile-сборки PyInstaller."""
+    base = getattr(sys, "_MEIPASS", None)
+    if base is None:
+        base = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(base, *parts)
 
 
 def _default_vault_dir() -> str:
@@ -551,19 +559,52 @@ ORB_SPECS = [
 
 
 class AuroraBackground:
-    """Мягкие переливающиеся пятна на canvas — имитация «жидкого стекла»."""
+    """Мягкие переливающиеся пятна на canvas — имитация «жидкого стекла».
+
+    Анимация нарочно лёгкая: мало слоёв, обновление по реальному времени и
+    пауза во время прокрутки списка, чтобы колесико не подтормаживало.
+    """
+
+    TICK_MS = 50            # ~20 кадров/с — плавно для медленного дрейфа
+    RING_COUNT = 18         # меньше овалов, чем в 22, но без заметных ступеней
+    BAND_COUNT = 22
+    PARTICLE_COUNT = 16
 
     def __init__(self, canvas: tk.Canvas):
         self.canvas = canvas
         self._items = []      # (canvas_id, orb_index, radius)
-        self._particles = []  # (canvas_id, fx, fy, phase, radius)
+        self._particles = []  # [canvas_id, fx, fy, phase, radius, color_idx]
         self._orbs = [dict(spec, base_r=0.0) for spec in ORB_SPECS]
         self._w, self._h = 980, 680
         self._t = 0.0
+        self._last_time = time.monotonic()
+        self._pause_until = 0.0
+        self._tick_job = None
         self._resize_job = None
+        self._particle_colors = [
+            mix("#0a1424", "#7f9fe0", 0.10 + 0.22 * (i / 4))
+            for i in range(5)
+        ]
         self.canvas.bind("<Configure>", self._on_configure)
         self._rebuild(force=True)
-        self._tick()
+        self._schedule_tick(self.TICK_MS)
+
+    def pause(self, milliseconds: int = 260):
+        """Приостанавливает перерисовку фона (например, на время прокрутки)."""
+        self._pause_until = max(
+            self._pause_until, time.monotonic() + milliseconds / 1000.0)
+
+    def _schedule_tick(self, delay_ms: int):
+        if self._tick_job is not None:
+            try:
+                self.canvas.after_cancel(self._tick_job)
+            except Exception:
+                pass
+        try:
+            self._tick_job = self.canvas.after(max(1, int(delay_ms)),
+                                               self._tick)
+        except tk.TclError:
+            self._tick_job = None
 
     def _on_configure(self, _event=None):
         try:
@@ -593,7 +634,7 @@ class AuroraBackground:
         canvas.delete("scene")
 
         # Очень мягкий вертикальный градиент основы
-        bands = 40
+        bands = self.BAND_COUNT
         for i in range(bands):
             y0 = int(h * i / bands)
             y1 = int(h * (i + 1) / bands) + 1
@@ -605,7 +646,7 @@ class AuroraBackground:
 
         # Кольца-градиенты для каждого пятна
         rings = []
-        ring_count = 22
+        ring_count = self.RING_COUNT
         for orb_index, orb in enumerate(self._orbs):
             orb["base_r"] = orb["rf"] * min(w, h)
             base = mix("#070b14", "#0b1527", orb["fy"])
@@ -623,22 +664,37 @@ class AuroraBackground:
 
         # Мелкие «пылинки», которые мерцают
         self._particles = []
-        for i in range(24):
+        for i in range(self.PARTICLE_COUNT):
             fx = (i * 0.61803398875) % 1.0
             fy = (i * 0.38196601125 + 0.13) % 1.0
             phase = (i * 1.7) % (2 * math.pi)
             item = canvas.create_oval(0, 0, 0, 0, fill="#16233c", outline="",
                                       tags="scene")
-            self._particles.append((item, fx, fy, phase, 1.0 + (i % 3) * 0.55))
+            self._particles.append(
+                [item, fx, fy, phase, 1.0 + (i % 3) * 0.55, -1])
 
     def _tick(self):
+        self._tick_job = None
         try:
             if not self.canvas.winfo_exists():
                 return
+            visible = bool(self.canvas.winfo_viewable())
         except tk.TclError:
             return
+        now = time.monotonic()
+        if not visible or now < self._pause_until:
+            # Не перерисовываем фон под прокруткой/в свёрнутом окне.
+            self._last_time = now
+            delay = self.TICK_MS
+            if now < self._pause_until:
+                delay = min(delay, max(15, int(
+                    (self._pause_until - now) * 1000) + 8))
+            self._schedule_tick(delay)
+            return
 
-        self._t += 0.045
+        dt = min(max(now - self._last_time, 0.0), 0.12)
+        self._last_time = now
+        self._t += dt * 0.82
         w, h = self._w, self._h
         centers = []
         for orb in self._orbs:
@@ -648,29 +704,98 @@ class AuroraBackground:
                 self._t * orb["speed"] * 0.8 + orb["phase"])) * h
             centers.append((cx, cy))
 
+        started = time.perf_counter()
+        coords = self.canvas.coords
         for item, orb_index, radius in self._items:
             cx, cy = centers[orb_index]
-            try:
-                self.canvas.coords(item, cx - radius, cy - radius,
-                                   cx + radius, cy + radius)
-            except tk.TclError:
-                return
+            coords(item, cx - radius, cy - radius,
+                   cx + radius, cy + radius)
 
-        for item, fx, fy, phase, base_radius in self._particles:
+        for particle in self._particles:
+            item, fx, fy, phase, base_radius, color_idx = particle
             twinkle = 0.5 + 0.5 * math.sin(self._t * 1.6 + phase)
             x = fx * w + 5 * math.sin(self._t * 0.5 + phase)
             y = fy * h + 4 * math.cos(self._t * 0.4 + phase)
             radius = base_radius * (0.8 + 0.4 * twinkle)
-            try:
-                self.canvas.coords(item, x - radius, y - radius,
-                                   x + radius, y + radius)
-                self.canvas.itemconfig(
-                    item, fill=mix("#0a1424", "#7f9fe0", 0.10 + 0.22 * twinkle)
-                )
-            except tk.TclError:
-                return
+            coords(item, x - radius, y - radius,
+                   x + radius, y + radius)
+            bucket = min(4, max(0, int(twinkle * 5)))
+            if bucket != color_idx:
+                self.canvas.itemconfigure(
+                    item, fill=self._particle_colors[bucket])
+                particle[5] = bucket
 
-        self.canvas.after(55, self._tick)
+        # Компенсируем время самой перерисовки, чтобы держать ~20 к/с.
+        spent_ms = (time.perf_counter() - started) * 1000.0
+        self._schedule_tick(max(15, self.TICK_MS - spent_ms))
+
+
+class SmoothScrollableFrame(ctk.CTkScrollableFrame):
+    """CTkScrollableFrame, объединяющий события колесика в один кадр.
+
+    На Windows CTk прокручивает встроенный Canvas на каждое событие
+    колесика. При быстром вращении события идут пачкой и каждая прокрутка
+    перерисовывает все дочерние виджеты. Здесь дельты накапливаются и
+    применяются одним шагом (не чаще ~120 раз/с), поэтому быстрая прокрутка
+    не ставит очередь из десятков перерисовок.
+    """
+
+    def __init__(self, *args, **kwargs):
+        self._wheel_pending = 0.0
+        self._wheel_job = None
+        self._wheel_alive = False
+        super().__init__(*args, **kwargs)
+        self._wheel_alive = True
+
+    def _mouse_wheel_all(self, event):
+        if not self._wheel_alive:
+            return
+        if not sys.platform.startswith("win"):
+            super()._mouse_wheel_all(event)
+            return
+        try:
+            if not self._check_if_valid_scroll(event.widget):
+                return
+        except Exception:
+            return
+        delta = getattr(event, "delta", 0)
+        if not delta:
+            return
+        self._wheel_pending += -delta / 6.0
+        if self._wheel_job is None:
+            try:
+                self._wheel_job = self.after(8, self._flush_wheel)
+            except tk.TclError:
+                self._wheel_job = None
+
+    def _flush_wheel(self):
+        self._wheel_job = None
+        if not self._wheel_alive:
+            return
+        pixels = int(round(self._wheel_pending))
+        self._wheel_pending -= pixels
+        if not pixels:
+            return
+        try:
+            if not self._parent_canvas.winfo_exists():
+                return
+            if self._parent_canvas.yview() != (0.0, 1.0):
+                self._parent_canvas.yview("scroll", pixels, "units")
+        except tk.TclError:
+            return
+
+    def destroy(self):
+        self._wheel_alive = False
+        job, self._wheel_job = self._wheel_job, None
+        if job is not None:
+            try:
+                self.after_cancel(job)
+            except Exception:
+                pass
+        try:
+            super().destroy()
+        except tk.TclError:
+            pass
 
 
 # ==========================================
@@ -685,12 +810,15 @@ class PasswordManagerApp(ctk.CTk):
         self.geometry("980x680")
         self.minsize(860, 600)
         self.configure(fg_color="#0f1c36")
+        self._app_icons = []
+        self._apply_window_icon()
 
         self.master_password = ""
         self.entries = []
 
         # Служебное состояние анимаций
         self._last_activity = time.monotonic()
+        self._scroll_anim_until = 0.0
         self._palette = None
         self._toast = None
         self._toast_token = 0
@@ -720,6 +848,42 @@ class PasswordManagerApp(ctk.CTk):
         self.after(1000, self._watch_idle)
 
     # ---------- ОБЩИЕ АНИМАЦИИ И ХЕЛПЕРЫ ----------
+    def _apply_window_icon(self, window=None):
+        """Ставит фирменную иконку в заголовок окна, на панель задач и диалоги."""
+        target = window if window is not None else self
+        ico = resource_path("assets", "app.ico")
+        applied = False
+        if os.path.exists(ico):
+            try:
+                target.iconbitmap(ico)
+                applied = True
+            except tk.TclError:
+                pass
+        # Не даём CustomTkinter заменить иконку своей через 200 мс.
+        try:
+            target._iconbitmap_method_called = True
+        except Exception:
+            pass
+        if applied:
+            return
+        icons = []
+        for name in ("app_icon_32.png", "app_icon_64.png",
+                     "app_icon_256.png"):
+            path = resource_path("assets", name)
+            if not os.path.exists(path):
+                continue
+            try:
+                icons.append(tk.PhotoImage(master=target, file=path))
+            except tk.TclError:
+                pass
+        if icons:
+            try:
+                target.iconphoto(True, *icons)
+                if window is None:
+                    self._app_icons = icons
+            except tk.TclError:
+                pass
+
     def _fade_in_window(self, step: int = 0, steps: int = 12):
         if not self.winfo_exists():
             return
@@ -851,17 +1015,22 @@ class PasswordManagerApp(ctk.CTk):
     def _bind_hover(self, card):
         """Подсветка карточки при наведении (без мерцания на дочерних виджетах)."""
         def enter(_event=None):
-            if not card.winfo_exists():
+            if not card.winfo_exists() or \
+                    time.monotonic() < self._scroll_anim_until:
                 return
             self._animate_color(card, GLASS_HOVER, "fg_color", steps=6, delay=18)
             self._animate_color(card, BORDER_HOVER, "border_color", steps=6,
                                 delay=18)
 
         def leave_later(_event=None):
+            if time.monotonic() < self._scroll_anim_until:
+                return
             self.after(35, leave)
 
         def leave():
-            if not card.winfo_exists() or self._pointer_inside(card):
+            if not card.winfo_exists() or \
+                    time.monotonic() < self._scroll_anim_until or \
+                    self._pointer_inside(card):
                 return
             self._animate_color(card, GLASS, "fg_color", steps=8, delay=20)
             self._animate_color(card, BORDER_SOFT, "border_color", steps=8,
@@ -918,6 +1087,7 @@ class PasswordManagerApp(ctk.CTk):
         dialog = ctk.CTkToplevel(self)
         dialog.title(title)
         dialog.configure(fg_color=BG)
+        self._apply_window_icon(dialog)
         dialog.resizable(False, False)
         dialog.transient(self)
         self._center_window(dialog, width, height)
@@ -1078,11 +1248,17 @@ class PasswordManagerApp(ctk.CTk):
                 self.bind(sequence, handler)
             except tk.TclError:
                 pass
-        for sequence in ("<KeyPress>", "<ButtonPress>", "<MouseWheel>"):
+        for sequence in ("<KeyPress>", "<ButtonPress>"):
             try:
                 self.bind_all(sequence, self._mark_activity, add="+")
             except tk.TclError:
                 pass
+        # Регистрируется раньше обработчиков прокрутки, поэтому фон успевает
+        # поставиться на паузу до перерисовки списка.
+        try:
+            self.bind_all("<MouseWheel>", self._on_wheel_activity, add="+")
+        except tk.TclError:
+            pass
 
     def _dialog_is_open(self) -> bool:
         try:
@@ -1146,6 +1322,14 @@ class PasswordManagerApp(ctk.CTk):
 
     def _mark_activity(self, _event=None):
         self._last_activity = time.monotonic()
+
+    def _on_wheel_activity(self, _event=None):
+        now = time.monotonic()
+        self._last_activity = now
+        self._scroll_anim_until = now + 0.26
+        aurora = getattr(self, "aurora", None)
+        if aurora is not None:
+            aurora.pause(260)
 
     def _watch_idle(self):
         try:
@@ -1469,7 +1653,7 @@ class PasswordManagerApp(ctk.CTk):
         )
         lock_btn.grid(row=0, column=6, rowspan=2, padx=(0, 16), pady=18)
 
-        self.scroll_frame = ctk.CTkScrollableFrame(
+        self.scroll_frame = SmoothScrollableFrame(
             self, fg_color=BG_SOFT, corner_radius=22, border_width=1,
             border_color="#182642", scrollbar_fg_color=BG_SOFT,
             scrollbar_button_color="#233458",
@@ -1774,7 +1958,7 @@ class PasswordManagerApp(ctk.CTk):
         palette_entry.pack(fill="x", padx=16, pady=(10, 12))
         dialog.palette_entry = palette_entry
 
-        list_frame = ctk.CTkScrollableFrame(
+        list_frame = SmoothScrollableFrame(
             box, fg_color="transparent", scrollbar_fg_color="transparent",
             scrollbar_button_color="#233458",
             scrollbar_button_hover_color="#31497c",

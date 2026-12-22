@@ -1,16 +1,24 @@
 # -*- mode: python ; coding: utf-8 -*-
+import os
 
+project_dir = SPECPATH
+assets_dir = os.path.join(project_dir, 'assets')
 
 a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=[],
-    datas=[],
+    datas=[
+        (os.path.join(assets_dir, 'app.ico'), 'assets'),
+        (os.path.join(assets_dir, 'app_icon_32.png'), 'assets'),
+        (os.path.join(assets_dir, 'app_icon_64.png'), 'assets'),
+        (os.path.join(assets_dir, 'app_icon_256.png'), 'assets'),
+    ],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=['PIL'],
     noarchive=False,
     optimize=0,
 )
@@ -23,6 +31,7 @@ exe = EXE(
     a.datas,
     [],
     name='PassManager',
+    icon=os.path.join(assets_dir, 'app.ico'),
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

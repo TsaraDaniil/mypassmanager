@@ -317,7 +317,14 @@ class PasswordPolicyTests(unittest.TestCase):
 
     def test_min_length_constant(self):
         self.assertEqual(pm.MIN_MASTER_PASSWORD_LENGTH, 12)
-        self.assertEqual(pm.APP_VERSION, "1.1.0")
+        self.assertEqual(pm.APP_VERSION, "1.1.1")
+
+    def test_brand_icon_assets_present(self):
+        for name in ("app.ico", "app_icon_32.png", "app_icon_64.png",
+                     "app_icon_256.png"):
+            path = pm.resource_path("assets", name)
+            self.assertTrue(os.path.isfile(path), path)
+            self.assertGreater(os.path.getsize(path), 500, path)
 
 
 @unittest.skipUnless(
